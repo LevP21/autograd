@@ -84,15 +84,33 @@ class Tensor:
     def size(
         self,
         dim: int | None = None
-    ) -> Tuple[int] | int:
+    ) -> Tuple[int, ...] | int:
         """
         Size of a particular dimension or the shape of the current view
 
         Args:
-            dim (int or None): Dimension which size to return
+            dim (int, optional): Dimension which size to return
         """
 
         return self.data.size(dim)
+
+
+    @property
+    def stride(
+        self,
+        dim: int | None = None
+    ) -> Tuple[int, ...] | int:
+        """
+        Stride of a particular dimension or tuple of all strides
+
+        Args:
+            dim (int, optional): Dimension which stride to return
+        """
+
+        if not dim:
+            dim = slice(None)
+
+        return self.data.strides[dim]
 
     
     def item(self):

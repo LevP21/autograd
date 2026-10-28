@@ -541,7 +541,7 @@ def log(
     t: Tensor
 ) -> Tensor:
     """
-    Calculate the natural logarithm of each element of the input tensor
+    Calculates the natural logarithm of each element of the input tensor
 
     Args:
         t (Tensor): Input tensor
@@ -565,7 +565,7 @@ def exp(
     t: Tensor
 ) -> Tensor:
     """
-    Calculate the exponential function using the base constant e of each element of the input tensor
+    Calculates the exponential function using the base constant e of each element of the input tensor
 
     Args:
         t (Tensor): Input tensor
@@ -591,7 +591,7 @@ def clip(
     max: float
 ) -> Tensor:
     """
-    Clip the tensor from min to max
+    Clips the tensor from min to max
 
     Args:
         t (Tensor): The input tensor
@@ -615,7 +615,7 @@ def clip(
 
 def contiguous(t: Tensor) -> Tensor:
     """
-    Make the tensor have a contiguous area in memory
+    Makes the tensor have a contiguous area in memory
 
     Args:
         t (Tensor): Input tensor
@@ -631,6 +631,74 @@ def contiguous(t: Tensor) -> Tensor:
 
     out._backward = t._backward
     
+    return out
+
+
+def as_strided(
+    t: Tensor,
+    size: Tuple[int, ...],
+    stride: Tuple[int, ...],
+    storage_offset: int | None = None
+) -> Tensor:
+    """
+    Creates the view of the input tensor with specified size, stride and storage offset
+
+    Args:
+        size (Tuple[int]): Size for new tensor view
+        stride (Tuple[int]): Stride for new tensor view
+        storage_offset (int, optional): Storage offset for new tensor view
+
+    Returns:
+        Tensor: View of the input tensor
+    """
+
+    if storage_offset is None:
+        storage_offset = 0
+
+    if len(size) != len(stride):
+        raise ValueError("size and stride must have the same number of dimensions")
+
+    if storage_offset < 0:
+        raise ValueError("storage_offset must be non-negative")
+
+    storage = t.data.reshape(-1)
+
+    if all(dim > 0 for dim in size):
+        max_offset = storage_offset + np.sum([(dim - 1) * s for dim, s in zip(size, stride)])
+
+        if max_offset >= storage.size:
+            raise ValueError("as_strided view exceeds the input storage bounds")
+
+    strided_view = np.lib.stride_tricks.as_strided(
+        storage[storage_offset:],
+        shape=size,
+        strides=tuple(s * storage.itemsize for s in stride)
+    )
+
+    out = Tensor(data=strided_view, requires_grad=t.requires_grad, _children=(t,))
+
+    def _backward():
+        indices = np.indices(out.shape)
+        
+        offsets = np.full(out.shape, storage_offset, dtype=np.intp)
+
+        for dim, s in enumerate(stride):
+            offsets += indices[dim] * s
+
+        flat_offsets = offsets.ravel()
+
+        grad_flattened = t.grad.ravel()
+
+        np.add.at(
+            grad_flattened,
+            flat_offsets,
+            out.grad.ravel(),
+        )
+
+        t.grad = np.reshape(grad_flattened, t.shape)
+
+    out._backward = _backward
+
     return out
 
 
@@ -1779,9 +1847,9 @@ def take(
     if index.dtype not in (np.int8, np.int16, np.int32, np.int64):
         index = type(index, np.int32)
 
-    index_raveled = index.data.ravel()
+    index_flattened = index.data.ravel()
 
-    flattened_data = t.data.ravel()[index_raveled]
+    flattened_data = t.data.ravel()[index_flattened]
 
     out = Tensor(
         data=np.reshape(flattened_data, index.shape),
@@ -1792,12 +1860,12 @@ def take(
     def _backward():
         if t.requires_grad:
             if index.ndim > 0:
-                index_coefficients = element_counts_along_axis(index_raveled, axis=0)
+                index_coefficients = element_counts_along_axis(index_flattened, axis=0)
             else:
                 index_coefficients = 1
 
             grad_flattened = t.grad.ravel()
-            grad_flattened[index_raveled] += out.grad.ravel() * index_coefficients
+            grad_flattened[index_flattened] += out.grad.ravel() * index_coefficients
 
             t.grad = np.reshape(grad_flattened, t.shape)
 
@@ -1828,16 +1896,16 @@ def masked_select (
         mask = type(mask, bool)
 
     if mask.shape != t.shape:
-        mask_raveled = np.broadcast_to(mask.data, t.shape).ravel()
+        mask_flattened = np.broadcast_to(mask.data, t.shape).ravel()
     else:
-        mask_raveled = mask.data.ravel()
+        mask_flattened = mask.data.ravel()
 
-    out = Tensor(data=t.data.ravel()[mask_raveled], requires_grad=t.requires_grad, _children=(t,))
+    out = Tensor(data=t.data.ravel()[mask_flattened], requires_grad=t.requires_grad, _children=(t,))
 
     def _backward():
         if t.requires_grad:
             grad_flattened = t.grad.ravel()
-            grad_flattened[mask_raveled] += out.grad.ravel()
+            grad_flattened[mask_flattened] += out.grad.ravel()
 
             t.grad = np.reshape(grad_flattened, t.shape)
 
