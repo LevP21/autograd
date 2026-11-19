@@ -78,7 +78,8 @@ class Tensor:
         Length of the current view of tensor in elements
         """
 
-        return int(np.prod(self.data))
+        return int(np.prod(self.shape))
+    
 
     @property
     def size(
