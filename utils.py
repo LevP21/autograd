@@ -5,31 +5,31 @@ import numpy as np
 from tensor import Tensor
 
 def unbroadcast(
-    grad: Tensor,
-    shape: Tuple[int, ...]
+    t: Tensor,
+    shape: int | Tuple[int, ...]
 ):
     """
     Squeezes the shape of the input tensor to the specific shape
 
     Args:
-        grad (Tensor): The input tensor
-        shape: The shape to squeeze the input tensor to
+        t (Tensor): The input tensor
+        shape (int or Tuple[int, ...]): The shape to squeeze the input tensor to
 
     Returns:
         Tensor: Tensor with the squeezed value
     """
 
-    if grad.shape == ():
-        grad = np.full(shape, grad)
+    if t.shape == ():
+        t = np.full(shape, t)
 
-    while len(grad.shape) > len(shape):
-        grad = grad.sum(axis=0)
+    while len(t.shape) > len(shape):
+        t = t.sum(axis=0)
 
     for i, dim in enumerate(shape):
-        if dim == 1 and grad.shape[i] != 1:
-            grad = grad.sum(axis=i, keepdims=True)
+        if dim == 1 and t.shape[i] != 1:
+            t = t.sum(axis=i, keepdims=True)
 
-    return grad
+    return t
 
 
 def element_counts_along_axis(
@@ -80,3 +80,51 @@ def has_duplicates_along_axis(
     array = np.sort(array, axis=-1)
 
     return np.any(np.diff(array, axis=-1) == 0)
+
+
+def compute_full_indices(
+    shape: int | Tuple[int, ...],
+    dim: int,
+    indices: np.ndarray
+) -> np.ndarray:
+    """
+    Computes full array-size indices after agrmax or agrmin functions with reduction along dimension
+
+    Args:
+        shape (int or Tuple[int, ...]): Initial array shape
+        dim (int): Dimension along which reduction was performed
+        indices (np.ndarray): Indices received after argmax or argmin functions
+    
+    Returns:
+        np.ndarray: Full array-size indices which can be used for getting a value from the array
+    """
+
+    dim %= len(shape)
+    tensor_indices = np.indices(shape, sparse=True)
+
+    full_indices = tuple((*tensor_indices[:dim], indices, *tensor_indices[dim+1:]))
+
+    return full_indices
+
+
+def restore_keepdims(
+    array: np.ndarray,
+    original_ndim: int,
+    dim: int | Tuple[int, ...] | None
+) -> np.ndarray:
+    """
+    Restores original dimension number before a reduction function with keepdim=False
+
+    Args:
+        array (np.ndarray): Input array
+        original_ndim (int): Initial number of dimensions before reduction
+        dim (int or Tuple[int, ...], optional): Dimensions along which reduction was performed
+
+    Returns:
+        np.ndarray: Array with initial number of dimensions
+    """
+
+    if array.ndim == original_ndim or dim is None:
+        return array
+
+    return np.expand_dims(array, axis=dim)

@@ -147,15 +147,14 @@ def add(
     """
 
     other = other if isinstance(other, Tensor) else Tensor(other)
+
     out = Tensor(self.data + other.data, requires_grad=(self.requires_grad or other.requires_grad), _children=(self, other))
 
     def _backward():
-        # the unbroadcast squeezes the shape of output tensor to the shape of input tensor in case shapes are different after the function
-        # so that gradient flows during backward with correct shape
         if self.requires_grad:
-            self.grad += unbroadcast(out.grad, self.grad.shape)
+            self.grad += unbroadcast(out.grad, self.shape)
         if other.requires_grad:
-            other.grad += unbroadcast(out.grad, other.grad.shape)
+            other.grad += unbroadcast(out.grad, other.shape)
 
     out._backward = _backward
 
@@ -201,7 +200,17 @@ def sub(
 
     other = other if isinstance(other, Tensor) else Tensor(other)
 
-    return self + (-other)
+    out = Tensor(self.data - other.data, requires_grad=(self.requires_grad or other.requires_grad), _children=(self, other))
+
+    def _backward():
+        if self.requires_grad:
+            self.grad += unbroadcast(out.grad, self.shape)
+        if other.requires_grad:
+            other.grad += -unbroadcast(out.grad, other.shape)
+
+    out._backward = _backward
+
+    return out
 
 Tensor.__sub__ = sub
 
@@ -265,13 +274,14 @@ def mul(
     """
 
     other = other if isinstance(other, Tensor) else Tensor(other)
+
     out = Tensor(self.data * other.data, requires_grad=(self.requires_grad or other.requires_grad), _children=(self, other))
 
     def _backward():
         if self.requires_grad:
-            self.grad += unbroadcast(other.data * out.grad, self.grad.shape)
+            self.grad += unbroadcast(other.data * out.grad, self.shape)
         if other.requires_grad:
-            other.grad += unbroadcast(self.data * out.grad, other.grad.shape)
+            other.grad += unbroadcast(self.data * out.grad, other.shape)
 
     out._backward = _backward
 
@@ -320,7 +330,7 @@ def pow(
     out = Tensor(self.data**other.data, requires_grad=(self.requires_grad or other.requires_grad), _children=(self, other))
 
     def _backward():
-        # tabular derivative: d((x)^pow) = pow * x^(pow-1)
+        # tabular derivative: d(x^pow) = pow * x^(pow-1)
         if self.requires_grad:
             self.grad += self.data**(other.data-1) * other.data * out.grad
         # tabular derivative: d(base^x) = base^x * ln(base)
@@ -369,7 +379,21 @@ def truediv(
         Tensor: Tensor with the divided value of two input tensors with the highest compatible shape
     """
 
-    return self * other**(-1)
+    other = other if isinstance(other, Tensor) else Tensor(other)
+
+    out = Tensor(self.data / other.data, requires_grad=(self.requires_grad or other.requires_grad), _children=(self, other))
+
+    def _backward():
+        # tabular derivative: d(x / denominator) = 1 / denominator
+        if self.requires_grad:
+            self.grad += unbroadcast(out.grad / other.data, self.shape)
+        # tabular derivative: d(numerator / x) = - numerator / x^2
+        if other.requires_grad:
+            other.grad += unbroadcast(out.grad * (-self.data / other.data**2), other.shape)
+
+    out._backward = _backward
+
+    return out
 
 Tensor.__truediv__ = truediv
 
@@ -436,33 +460,32 @@ Tensor.__matmul__ = matmul
 
 def sum(
     t: Tensor,
-    axis: Tuple[int] = None,
-    keepdims: bool = False
+    dim: int | Tuple[int, ...] | None = None,
+    keepdim: bool = False
 ) -> Tensor:
     """
-    Calculates the sum of the tensor over the given axis
+    Calculates the sum of the tensor over the given dimension
 
     Args:
         t (Tensor): Input tensor
-        axis (None or int or Tuple[int], optional): Axis or axes along which a sum is performed. The default, axis=None, will sum all of the elements of the input tensor. If axis is negative it counts from the last to the first axis.
-        keepdims (bool, optional): If this is set to True, the axes which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor.
+        dim (int or Tuple[int, ...], optional): Dimensions along which sum is computed. The default is to compute the sum of all the elements of the input tensor
+        keepdim (bool, optional): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor
 
     Returns:
-        Tensor: Tensor after the sum function
+        Tensor: Tensor with sum values
     """
 
-    out_data = t.data.sum(axis=axis, keepdims=keepdims)
+    out_data = t.data.sum(axis=dim, keepdims=keepdim)
     out = Tensor(out_data, requires_grad=t.requires_grad, _children=(t,))
 
-    # leaves all gradients according to structure
     def _backward():
         if t.requires_grad:
             grad = out.grad
-            if not keepdims and axis:
-                # returns old dimensions to tensor
-                grad = np.expand_dims(grad, axis=axis)
-            # broadcast the tensor to its old shape
-            t.grad += np.broadcast_to(grad, t.shape)
+
+            if not keepdim and dim:
+                grad = np.expand_dims(grad, axis=dim)
+
+            t.grad += grad
 
     out._backward = _backward
 
@@ -471,42 +494,470 @@ def sum(
 
 def mean(
     t: Tensor,
-    axis: Tuple[int] = None,
-    keepdims: bool = False
+    dim: int | Tuple[int, ...] | None = None,
+    keepdim: bool = False
 ) -> Tensor:
     """
-    Calculates the mean of the tensor over the given axis
+    Calculates the mean of the tensor over the given dimension
 
     Args:
         t (Tensor): Input tensor
-        axis (None or int or Tuple[int], optional): Axis or axes along which the means are computed. The default is to compute the mean of the flattened tensor.
-        keepdims (bool, optional): If this is set to True, the axes which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input array.
+        dim (int or Tuple[int, ...], optional): Dimensions along which mean is computed. The default is to compute mean of the flattened tensor
+        keepdim (bool, optional): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor
 
     Returns:
-        Tensor: Tensor after the mean function
+        Tensor: Tensor with mean values
     """
 
-    out_data = np.mean(t.data, axis=axis, keepdims=keepdims)
+    out_data = np.mean(t.data, axis=dim, keepdims=keepdim)
     out = Tensor(out_data, requires_grad=t.requires_grad, _children=(t,))
-    
-    # leaves all gradients according to structure
+
+    def _backward():
+        if t.requires_grad:
+            if dim is None:
+                t.grad += out.grad / t.numel
+            else:
+                grad = out.grad
+                
+                if not keepdim and dim:
+                    grad = np.expand_dims(grad, axis=dim)
+
+                if isinstance(dim, Tuple):
+                    mean_count = np.prod(list(t.shape[axis] for axis in dim))
+                else:
+                    mean_count = t.shape[dim]
+
+                t.grad += grad / mean_count
+
+    out._backward = _backward
+
+    return out
+
+
+def prod(
+    t: Tensor,
+    dim: int | None = None,
+    keepdim: bool = False
+) -> Tensor:
+    """
+    Calculates the prod of the tensor over the given dimension
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int, optional): Dimension along which prod is computed. The default is to compute prod of the flattened tensor
+        keepdims (bool, optional): If this is set to True, the dimension which is reduced is left in the result as a dimension with size one. With this option, the result will broadcast correctly against the input tensor
+
+    Returns:
+        Tensor: Tensor with prod values
+    """
+
+    out = Tensor(np.prod(t.data, axis=dim, keepdims=keepdim), requires_grad=t.requires_grad, _children=(t,))
+
     def _backward():
         if t.requires_grad:
             grad = out.grad
-            if not keepdims and axis:
-                # returns old dimensions to tensor
-                grad = np.expand_dims(grad, axis=axis)
-            # broadcast the tensor to its old shape
-            if axis:
-                if isinstance(axis, Tuple):
-                    mean_count = np.sum(list(t.shape[ax] for ax in axis))
-                else:
-                    mean_count = t.shape[axis]
-            else:
-                mean_count = np.sum(t.shape)
-            t.grad += np.broadcast_to(grad, t.shape) / mean_count
+
+            if dim and not keepdim:
+                grad = np.expand_dims(grad, dim)
+
+            zero_mask = (t.data == 0)
+            zero_count = np.sum(zero_mask, axis=dim, keepdims=True)
+
+            prod_grad = np.where(
+                zero_count == 0,
+                restore_keepdims(out.data, t.ndim, dim) / t.data,
+                0
+            )
+
+            t.grad += grad * prod_grad
 
     out._backward = _backward
+
+    return out
+
+
+def var(
+    t: Tensor,
+    dim: int | Tuple[int, ...] | None = None,
+    correction: int = 1,
+    keepdim: bool = False
+) -> Tensor:
+    """
+    Calculates the variance of the tensor over the given dimension
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int or Tuple[int, ...], optional): Dimensions along which variance is computed. The default is to compute variance of the flattened tensor
+        correction (int): Difference between the sample size and sample degrees of freedom. Defaults to Bessel’s correction
+        keepdims (bool, optional): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor
+
+    Returns:
+        Tensor: Tensor with variance values
+    """
+
+    out = Tensor(
+        data=np.var(t.data, axis=dim, correction=correction, keepdims=keepdim),
+        requires_grad=t.requires_grad,
+        _children=(t,)
+    )
+
+    def _backward():
+        if t.requires_grad:
+            if dim is None:
+                t.grad += out.grad * 2 * (t.data - np.mean(t.data)) / (t.numel - correction)
+            else:
+                grad = out.grad
+
+                if not keepdim:
+                    grad = np.expand_dims(grad, dim)
+
+                if isinstance(dim, Tuple):
+                    var_count = np.prod(list(t.shape[axis] for axis in dim))
+                else:
+                    var_count = t.shape[dim]
+
+                t.grad += grad * 2 * (t.data - np.mean(t.data, axis=dim, keepdims=True)) / (var_count - correction)
+
+    out._backward = _backward
+
+    return out
+
+
+def std(
+    t: Tensor,
+    dim: int | Tuple[int, ...] | None = None,
+    correction: int = 1,
+    keepdim: bool = False
+) -> Tensor:
+    """
+    Calculates the standard deviation of the tensor over the given dimension
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int or Tuple[int, ...], optional): Dimensions along which standard deviation is computed. The default is to compute standard deviation of the flattened tensor
+        correction (int): Difference between the sample size and sample degrees of freedom. Defaults to Bessel’s correction
+        keepdims (bool, optional): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor
+
+    Returns:
+        Tensor: Tensor with standard deviation values
+    """
+    
+    out = Tensor(
+        data=np.std(t.data, axis=dim, correction=correction, keepdims=keepdim),
+        requires_grad=t.requires_grad,
+        _children=(t,)
+    )
+
+    def _backward():
+        if t.requires_grad:
+            if dim is None:
+                if out.item() != 0:
+                    t.grad += out.grad * (t.data - np.mean(t.data)) / ((t.numel - correction) * out.data)
+            else:
+                if not np.all(out.data == 0):
+                    grad = out.grad
+
+                    if not keepdim:
+                        grad = np.expand_dims(grad, dim)
+                    
+                    if isinstance(dim, Tuple):
+                        std_count = np.prod(list(t.shape[axis] for axis in dim))
+                    else:
+                        std_count = t.shape[dim]
+
+                    t.grad += grad * np.nan_to_num((t.data - np.mean(t.data, axis=dim, keepdims=True)) / restore_keepdims(((std_count - correction) * out.data), t.ndim, dim))
+
+    out._backward = _backward
+
+    return out
+
+
+def max(
+    t: Tensor,
+    dim: int | None = None,
+    keepdim: bool = False
+) -> Tensor | Tuple[Tensor]:
+    """
+    Finds maximum value in the tensor or all maximum values along one dimension
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int, optional): Dimension along which to find maximum values. If None (default value), finds maximum value along the entire tensor
+        keepdim (bool): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor.
+
+    Returns:
+        Tensor or Tuple[Tensor]: Tensor with maximum values or tuple with a tensor with maximum values along a particular dimension and a tensor with indices of these values
+    """
+
+    if dim is None:
+        out = Tensor(data=np.max(t.data, keepdims=keepdim), requires_grad=t.requires_grad, _children=(t,))
+
+        def _backward():
+            if t.requires_grad:
+                indices = np.where(t.data == out.data)
+
+                t.grad[indices] += out.grad / len(indices[0])
+
+        out._backward = _backward
+
+        return out
+    else:
+        out = Tensor(data=np.max(t.data, axis=dim, keepdims=keepdim), requires_grad=t.requires_grad, _children=(t,))
+
+        indices = Tensor(data=np.argmax(t.data, axis=dim, keepdims=keepdim), requires_grad=False, _children=(t,), dtype=np.int32)
+
+        def _backward():
+            if t.requires_grad:
+                # we need to find the full indices of argmax first
+                full_indices = compute_full_indices(shape=t.shape, dim=dim, indices=restore_keepdims(indices.data, original_ndim=t.ndim, dim=dim))
+
+                grad = out.grad
+
+                if not keepdim:
+                    grad = restore_keepdims(grad, original_ndim=t.ndim, dim=dim)
+                
+                t.grad[full_indices] += grad
+
+        out._backward = _backward
+
+        return out, indices
+
+
+def min(
+    t: Tensor,
+    dim: int | None = None,
+    keepdim: bool = False
+) -> Tensor | Tuple[Tensor]:
+    """
+    Finds minimum value in the tensor or all minimum values along one dimension
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int, optional): Dimension along which to find minimum values. If None (default value), finds minimum value along the entire tensor
+        keepdim (bool): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor.
+
+    Returns:
+        Tensor or Tuple[Tensor]: Tensor with minimum values or tuple with a tensor with minimum values along a particular dimension and a tensor with indices of these values
+    """
+
+    if dim is None:
+        out = Tensor(data=np.min(t.data, keepdims=keepdim), requires_grad=t.requires_grad, _children=(t,))
+
+        def _backward():
+            if t.requires_grad:
+                indices = np.where(t.data == out.data)
+
+                t.grad[indices] += out.grad / len(indices[0])
+
+        out._backward = _backward
+
+        return out
+    else:
+        out = Tensor(data=np.min(t.data, axis=dim, keepdims=keepdim), requires_grad=t.requires_grad, _children=(t,))
+
+        indices = Tensor(data=np.argmin(t.data, axis=dim, keepdims=keepdim), requires_grad=False, _children=(t,), dtype=np.int32)
+
+        def _backward():
+            if t.requires_grad:
+                # we need to find the full indices of argmin first
+                full_indices = compute_full_indices(shape=t.shape, dim=dim, indices=restore_keepdims(indices.data, original_ndim=t.ndim, dim=dim))
+
+                grad = out.grad
+                
+                if not keepdim:
+                    grad = restore_keepdims(grad, original_ndim=t.ndim, dim=dim)
+
+                t.grad[full_indices] += grad
+
+        out._backward = _backward
+
+        return out, indices
+
+
+def amax(
+    t: Tensor,
+    dim: int | Tuple[int, ...] | None = None,
+    keepdim: bool = False
+) -> Tensor:
+    """
+    Finds maximum value in the tensor or all maximum values along one or several dimensions
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int or Tuple[int, ...], optional): Dimensions along which to find maximum values. If None (default value), finds maximum value along the entire tensor
+        keepdim (bool): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor.
+
+    Returns:
+        Tensor: Tensor with maximum values along particular dimensions
+    """
+    
+    out = Tensor(data=np.amax(t.data, axis=dim, keepdims=keepdim), requires_grad=t.requires_grad, _children=(t,))
+
+    def _backward():
+        if t.requires_grad:
+            mask = t.data == restore_keepdims(out.data, original_ndim=t.ndim, dim=dim)
+
+            counts = np.broadcast_to(np.sum(
+                mask,
+                axis=dim,
+                keepdims=True,
+            ), shape=t.shape)
+            
+            t.grad += np.where(mask, restore_keepdims(out.grad, original_ndim=t.ndim, dim=dim) / np.where(mask, counts, 1), 0)
+
+    out._backward = _backward
+
+    return out
+
+
+def amin(
+    t: Tensor,
+    dim: int | Tuple[int, ...] | None = None,
+    keepdim: bool = False
+) -> Tensor:
+    """
+    Finds minimum value in the tensor or all minimum values along one or several dimensions
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int or Tuple[int, ...], optional): Dimensions along which to find minimum values. If None (default value), finds minimum value along the entire tensor
+        keepdim (bool): If this is set to True, the dimensions which are reduced are left in the result as dimensions with size one. With this option, the result will broadcast correctly against the input tensor.
+
+    Returns:
+        Tensor: Tensor with minimum values along particular dimensions
+    """
+    
+    out = Tensor(data=np.amin(t.data, axis=dim, keepdims=keepdim), requires_grad=t.requires_grad, _children=(t,))
+
+    def _backward():
+        if t.requires_grad:
+            mask = t.data == restore_keepdims(out.data, original_ndim=t.ndim, dim=dim)
+            
+            counts = np.broadcast_to(np.sum(
+                mask,
+                axis=dim,
+                keepdims=True,
+            ), shape=t.shape)
+            
+            t.grad += np.where(mask, restore_keepdims(out.grad, original_ndim=t.ndim, dim=dim) / np.where(mask, counts, 1), 0)
+
+    out._backward = _backward
+
+    return out
+
+
+def maximum(
+    t1: Tensor,
+    t2: Tensor
+) -> Tensor:
+    """
+    Computes the element-wise maximum of two tensors
+
+    Args:
+        t1 (Tensor): First input tensor
+        t2 (Tensor): Second input tensor
+
+    Returns:
+        Tensor: Tensor with maximum values of two input tensors
+    """
+
+    out = Tensor(
+        data=np.maximum(t1.data, t2.data),
+        requires_grad=(t1.requires_grad or t2.requires_grad),
+        _children=(t1, t2)
+    )
+
+    def _backward():
+        if t1.requires_grad:
+            mask = t1.data == out.data
+            mask_same = (t1.data == t2.data) & (t1.data == out.data)
+            delta = np.where(mask, out.grad / np.where(mask_same, 2, 1), 0)
+            t1.grad += unbroadcast(delta, shape=t1.shape)
+        if t2.requires_grad:
+            mask = t2.data == out.data
+            mask_same = (t1.data == t2.data) & (t2.data == out.data)
+            delta = np.where(mask, out.grad / np.where(mask_same, 2, 1), 0)
+            t2.grad += unbroadcast(delta, shape=t2.shape)
+
+    out._backward = _backward
+
+    return out
+
+
+def minimum(
+    t1: Tensor,
+    t2: Tensor
+) -> Tensor:
+    """
+    Computes the element-wise minimum of two tensors
+
+    Args:
+        t1 (Tensor): First input tensor
+        t2 (Tensor): Second input tensor
+
+    Returns:
+        Tensor: Tensor with minimum values of two input tensors
+    """
+    
+    out = Tensor(
+        data=np.minimum(t1.data, t2.data),
+        requires_grad=(t1.requires_grad or t2.requires_grad),
+        _children=(t1, t2)
+    )
+
+    def _backward():
+        if t1.requires_grad:
+            mask = t1.data == out.data
+            mask_same = (t1.data == t2.data) & (t1.data == out.data)
+            delta = np.where(mask, out.grad / np.where(mask_same, 2, 1), 0)
+            t1.grad += unbroadcast(delta, shape=t1.shape)
+        if t2.requires_grad:
+            mask = t2.data == out.data
+            mask_same = (t1.data == t2.data) & (t2.data == out.data)
+            delta = np.where(mask, out.grad / np.where(mask_same, 2, 1), 0)
+            t2.grad += unbroadcast(delta, shape=t2.shape)
+
+    out._backward = _backward
+
+    return out
+
+
+def argmax(
+    t: Tensor,
+    dim: int | None = None
+) -> Tensor:
+    """
+    Finds the index of maximum value in the tensor or the indices of all maximum values along one dimension
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int, optional): Dimension along which to find the indices of maximum values. If None (default value), finds the index of maximum value along the entire tensor
+    
+    Returns:
+        Tensor: Tensor with indices of maximum values
+    """
+
+    out = Tensor(data=np.argmax(t.data, axis=dim), requires_grad=False, _children=(t,), dtype=np.int32)
+
+    return out
+
+
+def argmin(
+    t: Tensor,
+    dim: int | None = None
+) -> Tensor:
+    """
+    Finds the index of minimum value in the tensor or the indices of all minimum values along one dimension
+
+    Args:
+        t (Tensor): Input tensor
+        dim (int, optional): Dimension along which to find the indices of minimum values. If None (default value), finds the index of minimum value along the entire tensor
+    
+    Returns:
+        Tensor: Tensor with indices of minimum values
+    """
+
+    out = Tensor(data=np.argmin(t.data, axis=dim), requires_grad=False, _children=(t,), dtype=np.int32)
 
     return out
 
@@ -523,6 +974,7 @@ def relu(
     Returns:
         Tensor: Tensor after the RELU function
     """
+
     out_data = np.maximum(t.data, 0.0)
 
     out = Tensor(out_data, requires_grad=t.requires_grad, _children=(t,))
@@ -549,6 +1001,7 @@ def log(
     Returns:
         Tensor: Tensor after the logarithm function
     """
+
     out = Tensor(np.log(t.data), requires_grad=t.requires_grad, _children=(t,))
 
     # tabular derivative: d(ln(x)) = 1/x
@@ -573,6 +1026,7 @@ def exp(
     Returns:
         Tensor: Tensor after the exponential function
     """
+
     out = Tensor(np.exp(t.data), requires_grad=t.requires_grad, _children=(t,))
 
     # tabular derivative: d(e^x) = e^x
@@ -585,21 +1039,21 @@ def exp(
     return out
 
 
-def clip(
+def clamp(
     t: Tensor,
     min: float,
     max: float
 ) -> Tensor:
     """
-    Clips the tensor from min to max
+    Clamps the tensor from min to max
 
     Args:
         t (Tensor): The input tensor
-        min (float): Min number for tensor clipping
-        max (float): Max number for tensor clipping
+        min (float): Min number for tensor clamping
+        max (float): Max number for tensor clamping
 
     Returns:
-        Tensor: Tensor with the clipped value
+        Tensor: Tensor with the clamped value
     """
 
     out = Tensor(data=np.clip(t.data, min, max), requires_grad=t.requires_grad, _children=(t._previous))
@@ -644,8 +1098,8 @@ def as_strided(
     Creates the view of the input tensor with specified size, stride and storage offset
 
     Args:
-        size (Tuple[int]): Size for new tensor view
-        stride (Tuple[int]): Stride for new tensor view
+        size (Tuple[int, ...]): Size for new tensor view
+        stride (Tuple[int, ...]): Stride for new tensor view
         storage_offset (int, optional): Storage offset for new tensor view
 
     Returns:
@@ -678,24 +1132,25 @@ def as_strided(
     out = Tensor(data=strided_view, requires_grad=t.requires_grad, _children=(t,))
 
     def _backward():
-        indices = np.indices(out.shape)
-        
-        offsets = np.full(out.shape, storage_offset, dtype=np.intp)
+        if t.requires_grad:
+            indices = np.indices(out.shape)
+            
+            offsets = np.full(out.shape, storage_offset, dtype=np.intp)
 
-        for dim, s in enumerate(stride):
-            offsets += indices[dim] * s
+            for dim, s in enumerate(stride):
+                offsets += indices[dim] * s
 
-        flat_offsets = offsets.ravel()
+            flat_offsets = offsets.ravel()
 
-        grad_flattened = t.grad.ravel()
+            grad_flattened = t.grad.ravel()
 
-        np.add.at(
-            grad_flattened,
-            flat_offsets,
-            out.grad.ravel(),
-        )
+            np.add.at(
+                grad_flattened,
+                flat_offsets,
+                out.grad.ravel(),
+            )
 
-        t.grad = np.reshape(grad_flattened, t.shape)
+            t.grad = np.reshape(grad_flattened, t.shape)
 
     out._backward = _backward
 
@@ -858,16 +1313,16 @@ def swapaxes(
 
 def movedim(
     t: Tensor,
-    source: Tuple[int],
-    destination: Tuple[int]
+    source: int | Tuple[int, ...],
+    destination: int | Tuple[int, ...]
 ) -> Tensor:
     """
     Method for moving axes of the input tensor to new position
 
     Args:
         t (Tensor): Input tensor
-        source (Tuple[int]): Indices of dimensions to move
-        destination (Tuple[int]): Indices for insertion of dimensions
+        source (int or Tuple[int, ...]): Indices of dimensions to move
+        destination (int or Tuple[int, ...]): Indices for insertion of dimensions
 
     Returns:
         Tensor: Tensor with moved dimensions
@@ -918,16 +1373,16 @@ def movedim(
 
 def moveaxis(
     t: Tensor,
-    source: Tuple[int],
-    destination: Tuple[int]
+    source: int | Tuple[int, ...],
+    destination: int | Tuple[int, ...]
 ) -> Tensor:
     """
     Method for moving axes of the input tensor to new position
 
     Args:
         t (Tensor): Input tensor
-        source (Tuple[int]): Indices of dimensions to move
-        destination (Tuple[int]): Indices for insertion of dimensions
+        source (int or Tuple[int, ...]): Indices of dimensions to move
+        destination (int or Tuple[int, ...]): Indices for insertion of dimensions
 
     Returns:
         Tensor: Tensor with moved dimensions
@@ -1081,14 +1536,14 @@ def broadcast_to(
 
 def squeeze(
     t: Tensor,
-    dim: Tuple[int] = None
+    dim: int | Tuple[int, ...] | None = None
 ) -> Tensor:
     """
     Method for removing dimensions of length 1 from the input tensor
 
     Args:
         t (Tensor): Input tensor
-        dim (None or int or Tuple[int]): Dimensions with lenght 1 which need to be removed from the input tensor
+        dim (int or Tuple[int, ...], optional): Dimensions with lenght 1 which need to be removed from the input tensor
 
     Returns:
         Tensor: Tensor with removed dimensions
@@ -1107,14 +1562,14 @@ def squeeze(
 
 def unsqueeze(
     t: Tensor,
-    dim: Tuple[int]
+    dim: int | Tuple[int, ...]
 ) -> Tensor:
     """
     Method for adding new dimensions to the input tensor
 
     Args:
         t (Tensor): Input tensor
-        dim (int or Tuple[int]): Positions where the new dimensions will be added
+        dim (int or Tuple[int, ...]): Positions where the new dimensions will be added
 
     Returns:
         Tensor: Tensor with added dimensions
@@ -1422,14 +1877,14 @@ def dstack(tensors: Tuple[Tensor]) -> Tensor:
 
 def repeat(
     t: Tensor,
-    repeats: Tuple[int]
+    repeats: int | Tuple[int, ...]
 ) -> Tensor:
     """
     Method for constructing a tensor by repeating specified dimensions of elemenst
 
     Args:
         t (Tensor): Input tensor
-        repeats (Tuple[int]): Number of each dimension to be repeated
+        repeats (int or Tuple[int, ...]): Number of each dimension to be repeated
 
     Returns:
         Tensor: Tensor with repeated elements
@@ -1464,14 +1919,14 @@ def repeat(
 
 def tile(
     t: Tensor,
-    dims: Tuple[int]
+    dims: int | Tuple[int, ...]
 ) -> Tensor:
     """
     Method for constructing a tensor by repeating specified dimensions of elemenst
 
     Args:
         t (Tensor): Input tensor
-        dims (Tuple[int]): Number of times tensor values to be repeated along each dimension
+        dims (int or Tuple[int, ...]): Number of times tensor values to be repeated along each dimension
 
     Returns:
         Tensor: Tensor with repeated elements
@@ -1482,7 +1937,7 @@ def tile(
 
 def repeat_interleave(
     t: Tensor,
-    repeats: Tuple[int],
+    repeats: int | Tuple[int, ...],
     dim: int | None = None
 ) -> Tensor:
     """
@@ -1490,7 +1945,7 @@ def repeat_interleave(
 
     Args:
         t (Tensor): Input tensor
-        repeats (int or Tuple[int]): The number of repetition for each element
+        repeats (int or Tuple[int, ...]): The number of repetition for each element
         dim (int, optional): The dimension along which to repeat the elements
 
     Returns:
@@ -1499,7 +1954,7 @@ def repeat_interleave(
 
     out = Tensor(data=np.repeat(t.data, repeats, axis=dim), requires_grad=t.requires_grad, _children=(t,))
 
-    if not dim:
+    if dim is None:
         dim = 0
     else:
         dim %= t.ndim
@@ -1874,7 +2329,7 @@ def take(
     return out
 
 
-def masked_select (
+def masked_select(
     t: Tensor,
     mask: Tensor
 ) -> Tensor:

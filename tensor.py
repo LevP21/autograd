@@ -55,7 +55,7 @@ class Tensor:
 
 
     @property
-    def shape(self) -> Tuple[int]:
+    def shape(self) -> Tuple[int, ...]:
         """
         Shape of the tensor
         """
